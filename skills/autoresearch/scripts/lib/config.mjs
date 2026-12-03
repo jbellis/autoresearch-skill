@@ -55,6 +55,8 @@ function readCompactEvery(root) {
 }
 export function refreshConfigLimits(cwd, state) {
   const cfg = readConfig(cwd);
+  state.informationalMetrics = Array.isArray(cfg.informationalMetrics) ? [...new Set(cfg.informationalMetrics.filter(x => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()))] : [];
+  state.noisePercent = typeof cfg.noisePercent === 'number' && Number.isFinite(cfg.noisePercent) && cfg.noisePercent > 0 ? cfg.noisePercent : null;
   state.maxExperiments = readMaxExperiments(cwd);
   state.compactEvery = readCompactEvery(cwd);
   state.experimentTimeGoalSeconds = readExperimentTimeGoalSeconds(cwd);

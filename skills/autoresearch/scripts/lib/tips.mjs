@@ -40,6 +40,11 @@ export function selectExperimentTips(ctx) {
     tips.push(`⚖️ Secondary tradeoff on keep: ${list} regressed >=5% vs baseline — verify this tradeoff is acceptable.`);
   }
 
+  if (ctx.status === "discard" && ctx.secondaryImprovements?.length) {
+    const list = ctx.secondaryImprovements.map(r => `${r.name} (${r.deltaPct > 0 ? "+" : ""}${r.deltaPct.toFixed(1)}%)`).join(", ");
+    tips.push(`📈 Discarded, but secondary metric improved >=5% vs last keep: ${list} — promote with ` + '`objectiveWeights`' + ` in ` + '`.auto/config.json`' + ` if it matters.`);
+  }
+
   // 4. Repeated crashes / check failures -> point directly at the full log file
   if ((ctx.consecutiveCrashes ?? 0) >= 2) {
     const logRef = ctx.checksLogPath ?? ctx.fullOutputPath;

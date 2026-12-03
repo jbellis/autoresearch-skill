@@ -7,6 +7,7 @@
  * skip the LLM call entirely and keep the summary lossless on what counts.
  */
 
+import { readConfig } from "./config.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { reconstructJsonlState, firstSuccessfulRun, firstComparableBaseline } from "./jsonl.mjs";
@@ -28,7 +29,13 @@ export function autoresearchSummaryPathsFor(workDir) {
  */
 export function buildAutoresearchCompactionSummary(paths) {
   const state = loadState(paths.jsonlPath);
-  const sections = [headerSection(), sessionSection(state), milestonesSection(state), rulesSection(paths.workDir, paths.mdPath), ideasSection(paths.workDir, paths.ideasPath), recentRunsSection(state, paths.workDir, paths.jsonlPath, paths.runs ?? paths.recentRuns ?? RECENT_RUN_LIMIT), nextStepSection()];
+  const explicit = paths.maxIterations;
+  const configured = paths.workDir ? readConfig(paths.workDir).maxIterations : null;
+  const maxIterations = Number.isInteger(explicit) && explicit > 0 ? explicit : typeof configured === 'number' && Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : null;
+  const count = currentSegmentRuns(state).length;
+  const limit = maxIterations !== null && count >= maxIterations ? `Iteration limit reached (${count} / ${maxIterations} runs). Do not start another experiment unless maxIterations is raised in .auto/config.json.` : null;
+  const recent = recentRunsSection(state, paths.workDir, paths.jsonlPath, paths.runs ?? paths.recentRuns ?? RECENT_RUN_LIMIT, { report: paths.report });
+  const sections = paths.report ? ['# Autoresearch Report', sessionSection(state), milestonesSection(state), recent] : [headerSection(limit), sessionSection(state), milestonesSection(state), rulesSection(paths.workDir, paths.mdPath), ideasSection(paths.workDir, paths.ideasPath), recent, nextStepSection(limit)];
   return sections.filter(Boolean).join("\n\n");
 }
 function loadState(jsonlPath) {
@@ -39,8 +46,8 @@ function loadState(jsonlPath) {
 // Sections
 // ---------------------------------------------------------------------------
 
-function headerSection() {
-  return ["# Autoresearch Compaction Summary", "", "The conversation history was discarded; the persisted autoresearch state below is the source of truth.", "Continue the experiment loop using only what is included here plus the live tools."].join("\n");
+function headerSection(limit) {
+  return ["# Autoresearch Compaction Summary", "", "The conversation history was discarded; the persisted autoresearch state below is the source of truth.", limit ? "The iteration limit for this segment has been reached; use the persisted state below to report or finalize." : "Continue the experiment loop using only what is included here plus the live tools."].join("\n");
 }
 function sessionSection(state) {
   const runs = currentSegmentRuns(state);
@@ -121,15 +128,16 @@ function ideasSection(workDir, ideasPath) {
   if (!content) return "";
   return `## Ideas Backlog (${readablePath(workDir, ideasPath)})\n\n${content}`;
 }
-function recentRunsSection(state, workDir, jsonlPath, limit = RECENT_RUN_LIMIT) {
+function recentRunsSection(state, workDir, jsonlPath, limit = RECENT_RUN_LIMIT, opts = {}) {
   const runs = state.results.slice(-limit);
   if (runs.length === 0) {
-    return "## Recent Runs\n\nNo runs yet — start with the first hypothesis.";
+    return opts.report ? "## Recent Runs\n\nNo runs yet." : "## Recent Runs\n\nNo runs yet — start with the first hypothesis.";
   }
   const lines = runs.map(run => formatRunLine(run, baselineFor(run, state.results)));
   return [`## Recent Runs (last ${runs.length})`, "", "Format: `#run status metric (delta) | desc | hyp: ... | next: ... | rollback: ...`", "", ...lines, "", `If you need more details, read additional lines from ${readablePath(workDir, jsonlPath)}.`].join("\n");
 }
-function nextStepSection() {
+function nextStepSection(limit) {
+  if (limit) return `## Next Step\n\n${limit}`;
   return ["## Next Step", "", "Pick the most promising hypothesis (from the ideas backlog or the latest `next:` hints in recent runs)", "and run the next experiment immediately. Do not stop until interrupted."].join("\n");
 }
 

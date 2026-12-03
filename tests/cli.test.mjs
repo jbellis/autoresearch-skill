@@ -50,3 +50,59 @@ test('pending recovery applies prior learning before logging the recovered run',
     const r=experiment(d); assert.equal(r.status,0,r.stderr); assert.equal(log(d)[0].asi.learning,'useful'); assert.equal(log(d).length,2);
   } finally {fs.rmSync(d,{recursive:true,force:true});}
 });
+test('noise confirmation uses mean or tiebreaker and runs checks once', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0);
+  assert.equal(cliRun(d,['config','--patch',JSON.stringify({noisePercent:5})]).status,0);
+  fs.writeFileSync(path.join(d,'.auto','checks.sh'),'echo check >> .auto/check-count\n');
+  measure(d, 'n=$(cat .auto/count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > .auto/count; case "$n" in 1) v=99;; 2) v=98;; esac; echo METRIC cost=$v');
+  let r=experiment(d); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/Confirmed \(2 runs, mean\): 98.5/); assert.equal(log(d).at(-1).metric,98.5); assert.equal(fs.readFileSync(path.join(d,'.auto','check-count'),'utf8').trim(),'check');
+  fs.rmSync(path.join(d,'.auto','count')); fs.rmSync(path.join(d,'.auto','check-count'));
+  measure(d, 'n=$(cat .auto/count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > .auto/count; case "$n" in 1) v=98;; 2) v=101;; 3) v=97;; esac; echo METRIC cost=$v');
+  r=experiment(d); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/Confirmed \(3 runs, median\): 98/); assert.deepEqual(log(d).at(-1).asi.confirm_samples,[98,101,97]); assert.equal(fs.readFileSync(path.join(d,'.auto','check-count'),'utf8').trim(),'check');
+}));
+test('confirmation crash skips checks and retains samples', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  fs.writeFileSync(path.join(d,'.auto','checks.sh'),'touch .auto/check-ran\n');
+  measure(d,'if test -f .auto/seen; then exit 7; fi; touch .auto/seen; echo METRIC cost=99');
+  const r=experiment(d); assert.equal(r.status,0,r.stderr); const entry=log(d).at(-1); assert.equal(entry.status,'crash'); assert.equal(entry.metric,0); assert.deepEqual(entry.asi.confirm_samples,[99]); assert.match(entry.asi.rollback_reason,/confirmation run 2 failed/); assert.equal(fs.existsSync(path.join(d,'.auto','check-ran')),false);
+}));
+test('confirmation tiebreaker rescues a noisy borderline negative first sample', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  measure(d,'n=$(cat .auto/count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > .auto/count; case "$n" in 1) v=104;; 2) v=98;; 3) v=98;; esac; echo METRIC cost=$v');
+  const r=experiment(d); assert.equal(r.status,0,r.stderr); const entry=log(d).at(-1); assert.equal(entry.status,'keep'); assert.equal(entry.metric,98); assert.deepEqual(entry.asi.confirm_samples,[104,98,98]); assert.match(r.stdout,/Confirmed \(3 runs, median\): 98/);
+}));
+test('summary report and live config validation', () => fixture(d => {
+  init(d); fs.writeFileSync(path.join(d,'.auto','prompt.md'),'SECRET_RULE\n'); fs.writeFileSync(path.join(d,'.auto','ideas.md'),'SECRET_IDEA\n');
+  assert.equal(cliRun(d,['config','--patch',JSON.stringify({noisePercent:0})]).status,2); assert.equal(cliRun(d,['config','--patch',JSON.stringify({informationalMetrics:[' ']})]).status,2);
+  assert.equal(cliRun(d,['config','--patch',JSON.stringify({maxIterations:1,noisePercent:null,informationalMetrics:['x']})]).status,0);
+  measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0);
+  const summary=cliRun(d,['summary']); assert.match(summary.stdout,/Iteration limit reached \(1 \/ 1 runs\)/); assert.doesNotMatch(summary.stdout,/Do not stop until interrupted|Continue the experiment loop/); assert.match(summary.stdout,/SECRET_RULE/);
+  const report=cliRun(d,['summary','--report']); assert.match(report.stdout,/# Autoresearch Report/); assert.doesNotMatch(report.stdout,/Next Step|conversation history|SECRET_RULE|SECRET_IDEA/);
+}));
+test('noise ties are bounded by segment best', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  measure(d,'echo METRIC cost=104'); let r=cliRun(d,['run','-d','tie','--keep-on-tie']); assert.equal(r.status,0,r.stderr); assert.equal(log(d).at(-1).status,'keep'); assert.match(r.stdout,/kept on tie within/);
+  measure(d,'echo METRIC cost=108'); r=cliRun(d,['run','-d','drift','--keep-on-tie']); assert.equal(r.status,0,r.stderr); assert.equal(log(d).at(-1).status,'discard');
+}));
+test('discards advise only secondary gains against latest keep, respecting informational metrics', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100; echo METRIC memory=100'); assert.equal(experiment(d).status,0);
+  measure(d,'echo METRIC cost=90; echo METRIC memory=80'); assert.equal(experiment(d).status,0);
+  measure(d,'echo METRIC cost=95; echo METRIC memory=78'); let r=experiment(d); assert.doesNotMatch(r.stdout,/secondary metric improved/);
+  measure(d,'echo METRIC cost=95; echo METRIC memory=70'); r=experiment(d); assert.match(r.stdout,/secondary metric improved/);
+  cliRun(d,['config','--patch',JSON.stringify({informationalMetrics:['memory']})]); r=experiment(d); assert.doesNotMatch(r.stdout,/secondary metric improved/);
+  measure(d,'echo METRIC cost=80; echo METRIC memory=120'); r=experiment(d); assert.doesNotMatch(r.stdout,/Secondary tradeoff/);
+}));
+test('confirmation median rejects a lucky first sample and aggregates secondary values', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  measure(d,'n=$(cat .auto/count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > .auto/count; case "$n" in 1) v=99; m=10;; 2) v=102; m=30;; 3) v=103; m=20;; esac; echo METRIC cost=$v; echo METRIC memory=$m');
+  const r=experiment(d); assert.equal(r.status,0,r.stderr); const entry=log(d).at(-1); assert.equal(entry.status,'discard'); assert.equal(entry.metric,102); assert.equal(entry.metrics.memory,20); assert.match(r.stdout,/Confirmed \(3 runs, median\)/);
+}));
+test('borderline discard displays noise floor and configuration hint', () => fixture(d => {
+  init(d); for (const n of [100,104,102]) { measure(d,`echo METRIC cost=${n}`); assert.equal(experiment(d).status,0); }
+  measure(d,'echo METRIC cost=101'); const r=experiment(d); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/Borderline discard: .*noise floor.*set noisePercent/);
+}));
+test('missing metric during confirmation leaves run unrecorded', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  measure(d,'if test -f .auto/seen; then echo no-metric; else touch .auto/seen; echo METRIC cost=99; fi');
+  const r=experiment(d); assert.equal(r.status,3); assert.equal(log(d).length,1);
+}));

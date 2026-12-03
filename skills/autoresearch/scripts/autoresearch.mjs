@@ -85,6 +85,7 @@ if (command === '_supervise') await runSupervisorProcess(args);else {
       }
     },
     summary: {
+      report: { type: 'boolean' },
       ...common,
       runs: {
         type: 'string'

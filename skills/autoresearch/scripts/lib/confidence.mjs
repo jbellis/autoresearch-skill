@@ -7,7 +7,7 @@ export function sortedMedian(values) {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
-export function computeConfidence(results, segment, direction) {
+export function computeNoiseFloor(results, segment) {
   const cur = currentResults(results, segment).filter(r => (r.status === "keep" || r.status === "discard") && r.metric > 0);
   if (cur.length < 3) return null;
   const values = cur.map(r => r.metric);
@@ -21,7 +21,15 @@ export function computeConfidence(results, segment, direction) {
   }
   const stepMedian = stepDeltas.length > 0 ? sortedMedian(stepDeltas) : 0;
   const noiseFloor = mad > 0 && stepMedian > 0 ? Math.min(mad, stepMedian) : mad || stepMedian;
-  if (noiseFloor === 0) return null;
+  return noiseFloor === 0 ? null : noiseFloor;
+}
+export function isWithinNoiseBand(metric, best, noisePercent) {
+  return best !== null && best !== 0 && Number.isFinite(metric) && typeof noisePercent === 'number' && Number.isFinite(noisePercent) && noisePercent > 0 && Math.abs(metric - best) / Math.abs(best) * 100 <= noisePercent;
+}
+export function computeConfidence(results, segment, direction) {
+  const cur = currentResults(results, segment).filter(r => (r.status === "keep" || r.status === "discard") && r.metric > 0);
+  const noiseFloor = computeNoiseFloor(results, segment);
+  if (noiseFloor === null) return null;
   const baseline = findBaselineMetric(results, segment);
   if (baseline === null) return null;
 

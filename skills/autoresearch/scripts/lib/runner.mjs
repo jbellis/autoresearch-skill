@@ -11,7 +11,7 @@ import { readConfig, writeConfigPatch, refreshConfigLimits } from './config.mjs'
 import { runSupervisedCommand } from './supervisor.mjs';
 import { MetricCollector, isAutoresearchShCommand } from './metrics.mjs';
 import { TimingCollector, summarizeTiming, timingSummary } from './timing.mjs';
-import { computeConfidence, findBaselineMetric, isBetter } from './confidence.mjs';
+import { computeConfidence, computeNoiseFloor, isWithinNoiseBand, sortedMedian, findBaselineMetric, isBetter } from './confidence.mjs';
 import { buildParetoCandidates, classifyCandidate, classifyGeoMeanCandidate, computeParetoFrontier, frontierBranchName, findCrossoverPair } from './pareto.mjs';
 import { findBaselineSecondary, resolveSecondaryDirection } from './projection.mjs';
 import { selectExperimentTips } from './tips.mjs';
@@ -247,45 +247,74 @@ export async function runExperiment(flags) {
       startedAt: Date.now(),
       logPath: '.auto/last-run.log'
     }));
-    const started = Date.now(),
-      timing = new TimingCollector(started),
-      metrics = new MetricCollector();
-    let tail = '';
-    const feed = stream => chunk => {
-      metrics.feed(chunk, stream);
-      timing.feed(chunk, stream);
-      tail = (tail + chunk.toString()).slice(-8192);
+    const started = Date.now();
+    let ended = started, tail = '';
+    const spans = [], timingWarnings = [];
+    const measureOnce = async () => {
+      const start = Date.now(), timing = new TimingCollector(start), metrics = new MetricCollector();
+      const feed = stream => chunk => {
+        metrics.feed(chunk, stream);
+        timing.feed(chunk, stream);
+        tail = (tail + chunk.toString()).slice(-8192);
+      };
+      const run = await runSupervisedCommand({
+        supervisorEntryPath: entrypoint, supervisorPrefixArgs: ['_supervise'], cwd: root,
+        shellCmd: command, timeoutMs: 1000 * (Number(p.timeout ?? p.timeout_seconds) || state.timeoutSeconds),
+        logPath: sessionFilePath(root, 'lastRunLog'), signal: abort.signal,
+        onStdoutChunk: feed('stdout'), onStderrChunk: feed('stderr')
+      });
+      ended = Date.now();
+      spans.push(...timing.finish(ended), { name: 'experiment_run', startedAt: start, endedAt: ended, source: 'automatic' });
+      timingWarnings.push(...timing.warnings);
+      return { run, values: metrics.finish() };
     };
-    const run = await runSupervisedCommand({
-      supervisorEntryPath: entrypoint,
-      supervisorPrefixArgs: ['_supervise'],
-      cwd: root,
-      shellCmd: command,
-      timeoutMs: 1000 * (Number(p.timeout ?? p.timeout_seconds) || state.timeoutSeconds),
-      logPath: sessionFilePath(root, 'lastRunLog'),
-      signal: abort.signal,
-      onStdoutChunk: feed('stdout'),
-      onStderrChunk: feed('stderr')
-    });
-    const ended = Date.now();
-    const spans = timing.finish(ended);
-    spans.push({
-      name: 'experiment_run',
-      startedAt: started,
-      endedAt: ended,
-      source: 'automatic'
-    });
-    if (deferred) return {
-      exitCode: signals[deferred]
-    };
+    let { run, values } = await measureOnce();
+    if (deferred) return { exitCode: signals[deferred] };
     if (run.supervisorFailed || run.error) return fail(`Benchmark supervisor failed: ${run.error || 'unknown error'}`);
-    const values = metrics.finish();
+    let passed = run.exitCode === 0 && !run.timedOut;
+    const kept = segment.filter(r => r.status === 'keep'),
+      best = kept.length ? kept.map(r => r.metric).reduce((a, b) => isBetter(b, a, state.bestDirection) ? b : a) : null;
+    const multi = state.objectives.length >= 2, pareto = multi && state.selectionStrategy === 'pareto';
+    const active = multi ? state.objectives : [{ name: state.metricName, direction: state.bestDirection }];
+    const valid = v => active.every(o => Number.isFinite(v[o.name]) && (o.direction !== 'higher' || v[o.name] > 0));
+    if (passed && !valid(values)) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
+    let metric = passed ? values[state.metricName] ?? 0 : 0;
+    const confirmSamples = [], sampleValues = [];
+    let confirmMethod = null, confirmationFailure = null;
+    if (!multi && passed && best !== null && state.noisePercent !== null && valid(values) && isWithinNoiseBand(metric, best, state.noisePercent)) {
+      confirmSamples.push(metric); sampleValues.push(values);
+      const passesGate = m => isBetter(m, best, state.bestDirection) || p.keep_on_tie && (m === best || isWithinNoiseBand(m, best, state.noisePercent));
+      for (let n = 2; n <= 3; n++) {
+        const result = await measureOnce();
+        run = result.run;
+        if (deferred) return { exitCode: signals[deferred] };
+        if (run.supervisorFailed || run.error) return fail(`Benchmark supervisor failed: ${run.error || 'unknown error'}`);
+        if (run.exitCode !== 0 || run.timedOut) {
+          passed = false;
+          metric = 0;
+          confirmationFailure = run.timedOut ? `confirmation run ${n} timeout` : `confirmation run ${n} failed (exit ${run.exitCode})`;
+          break;
+        }
+        if (!valid(result.values)) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
+        sampleValues.push(result.values); confirmSamples.push(result.values[state.metricName]);
+        if (n === 2 && passesGate(confirmSamples[0]) !== passesGate(confirmSamples[1])) continue;
+        confirmMethod = n === 2 ? 'mean' : 'median';
+        const aggregate = nums => n === 2 ? nums.reduce((a, b) => a + b, 0) / nums.length : sortedMedian(nums);
+        values = {};
+        for (const key of new Set(sampleValues.flatMap(v => Object.keys(v)))) {
+          const nums = sampleValues.map(v => v[key]).filter(Number.isFinite);
+          if (nums.length) values[key] = aggregate(nums);
+        }
+        metric = values[state.metricName];
+        break;
+      }
+    }
     let checks = null,
       checksTail = '';
     const checksFeed = chunk => {
       checksTail = (checksTail + chunk.toString()).slice(-65536);
     };
-    if (run.exitCode === 0 && !run.timedOut && fs.existsSync(sessionFilePath(root, 'checks'))) {
+    if (passed && fs.existsSync(sessionFilePath(root, 'checks'))) {
       const t = Date.now();
       checks = await runSupervisedCommand({
         supervisorEntryPath: entrypoint,
@@ -309,25 +338,14 @@ export async function runExperiment(flags) {
       };
       if (checks.supervisorFailed || checks.error) return fail(`Checks supervisor failed: ${checks.error || 'unknown error'}`);
     }
-    const passed = run.exitCode === 0 && !run.timedOut,
-      checksPassed = !checks || checks.exitCode === 0 && !checks.timedOut;
-    const active = state.objectives.length >= 2 ? state.objectives : [{
-      name: state.metricName,
-      direction: state.bestDirection
-    }];
-    if (passed && checksPassed && active.some(o => !Number.isFinite(values[o.name]) || o.direction === 'higher' && values[o.name] <= 0)) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
+    const checksPassed = !checks || checks.exitCode === 0 && !checks.timedOut;
     holding = true;
-    const kept = segment.filter(r => r.status === 'keep'),
-      best = kept.length ? kept.map(r => r.metric).reduce((a, b) => isBetter(b, a, state.bestDirection) ? b : a) : null;
-    const metric = passed ? values[state.metricName] ?? 0 : 0;
     const candidates = buildParetoCandidates(state.results, state.currentSegment, state.metricName);
-    const multi = state.objectives.length >= 2,
-      pareto = multi && state.selectionStrategy === 'pareto';
     let verdict = null;
     if (passed && checksPassed && multi) {
       verdict = pareto ? classifyCandidate(values, computeParetoFrontier(candidates, state.objectives).frontier, state.objectives, p.keep_on_tie) : classifyGeoMeanCandidate(values, candidates, state.objectives, state.maxRegressionPercent, p.keep_on_tie);
     }
-    const status = !passed ? 'crash' : !checksPassed ? 'checks_failed' : verdict ? verdict.status : best === null || isBetter(metric, best, state.bestDirection) || p.keep_on_tie && metric === best ? 'keep' : 'discard';
+    const status = !passed ? 'crash' : !checksPassed ? 'checks_failed' : verdict ? verdict.status : best === null || isBetter(metric, best, state.bestDirection) || p.keep_on_tie && (metric === best || isWithinNoiseBand(metric, best, state.noisePercent)) ? 'keep' : 'discard';
     const number = state.results.length + 1,
       now = Date.now(),
       secondary = {
@@ -337,6 +355,8 @@ export async function runExperiment(flags) {
     const asi = {
       ...(p.asi || {})
     };
+    if (confirmSamples.length) asi.confirm_samples = confirmSamples;
+    if (confirmationFailure) asi.rollback_reason = confirmationFailure;
     if (p.hypothesis && !asi.hypothesis) asi.hypothesis = p.hypothesis;
     const revisit = flags['revisits-run'] !== undefined && /^[1-9]\d*$/.test(flags['revisits-run']) ? Number(flags['revisits-run']) : p.revisits_run;
     if (typeof revisit === 'number' && Number.isSafeInteger(revisit) && revisit > 0) asi.revisits_run = revisit;
@@ -348,7 +368,7 @@ export async function runExperiment(flags) {
     if (!asi.rollback_reason && status === 'checks_failed') asi.rollback_reason = checks.timedOut ? 'checks timeout' : 'checks.sh failed';
     const fullTiming = {
       ...summarizeTiming(spans, segment.at(-1)?.timestamp ?? state.currentSegmentStartedAt ?? started, now),
-      warnings: timing.warnings
+      warnings: timingWarnings.slice(0, 8)
     };
     const entry = {
       type: 'run',
@@ -454,10 +474,16 @@ export async function runExperiment(flags) {
       }
       report += '\n';
     }
+    if (confirmSamples.length > 1 && confirmMethod) report += `🔁 Confirmed (${confirmSamples.length} runs, ${confirmMethod}): ${Number(metric.toPrecision(12))} [${confirmSamples.join(', ')}]\n`;
+    if (status === 'keep' && !multi && best !== null && !isBetter(metric, best, state.bestDirection) && p.keep_on_tie && metric !== best) report += `(kept on tie within ±${state.noisePercent}% noise band)\n`;
+    if (status === 'discard' && !multi && best !== null && Number.isFinite(metric)) {
+      const floor = computeNoiseFloor(state.results, state.currentSegment);
+      if (floor !== null && Math.abs(metric - best) <= floor) report += `📊 Borderline discard: ${(Math.abs(metric - best) / floor).toFixed(1)}× noise floor${state.noisePercent === null ? ' (set noisePercent in .auto/config.json to auto-confirm)' : ''}\n`;
+    }
     const original = firstComparableBaseline(state.results, state.metricName, state.metricUnit, state.bestDirection);
     if (status === 'keep' && original && original.segment !== state.currentSegment && original.metric) report += `Overall: ${((metric - original.metric) / Math.abs(original.metric) * 100).toFixed(1)}% from first baseline\n`;
     report += `TIMING start experiment_run ${started}\nTIMING end experiment_run ${ended}\n⏱ ${timingSummary(fullTiming)}\n`;
-    if (timing.warnings.length) report += `Timing notes: ${timing.warnings.join('; ')}\n`;
+    if (timingWarnings.length) report += `Timing notes: ${timingWarnings.join('; ')}\n`;
     if (Object.keys(secondary).length) report += `Secondary: ${Object.entries(secondary).map(([k, v]) => `${k}: ${v}`).join('  ')}\n`;
     if (Number.isSafeInteger(asi.revisits_run) && asi.revisits_run > 0) report += `↻ Revisiting #${asi.revisits_run}\n`;
     if (status === 'keep' && entry.confidence !== null) report += `📊 Marginal confidence: ${entry.confidence.toFixed(1)}× noise floor\n`;
@@ -487,8 +513,10 @@ export async function runExperiment(flags) {
       crashes++;
     }
     const baseSec = findBaselineSecondary(state.results, state.currentSegment, state.secondaryMetrics);
-    const regressions = [];
+    const regressions = [], secondaryImprovements = [];
+    const infoSet = new Set(state.informationalMetrics || []), activeNames = new Set(active.map(o => o.name));
     if (status === 'keep') for (const [name, value] of Object.entries(secondary)) {
+      if (infoSet.has(name)) continue;
       const base = baseSec[name],
         def = state.secondaryMetrics.find(x => x.name === name) || {
           name
@@ -499,6 +527,15 @@ export async function runExperiment(flags) {
           name,
           deltaPct: pct
         });
+      }
+    }
+    if (status === 'discard') for (const [name, value] of Object.entries(secondary)) {
+      if (infoSet.has(name) || activeNames.has(name) || !Number.isFinite(value)) continue;
+      const ref = [...runs].reverse().find(r => r.status === 'keep' && Number.isFinite(r.metrics?.[name]))?.metrics[name];
+      const def = state.secondaryMetrics.find(x => x.name === name) || { name };
+      if (ref !== undefined && ref !== 0 && isBetter(value, ref, resolveSecondaryDirection(def, state.bestDirection))) {
+        const pct = (value - ref) / Math.abs(ref) * 100;
+        if (Math.abs(pct) >= 5) secondaryImprovements.push({ name, deltaPct: pct });
       }
     }
     for (const tip of selectExperimentTips({
@@ -516,6 +553,7 @@ export async function runExperiment(flags) {
       fullOutputPath: '.auto/last-run.log',
       checksLogPath: checks ? '.auto/last-checks.log' : null,
       secondaryRegressions: regressions,
+      secondaryImprovements,
       crossover: live ? findCrossoverPair(live) : null,
       sessionId: state.sessionId,
       missingParams: [!asi.hypothesis && 'hypothesis', state.results.length > 1 && !p.prev_learning && 'prev_learning'].filter(Boolean)
@@ -587,7 +625,7 @@ export async function runSummary(flags) {
   const n = Number(flags.runs ?? 50);
   if (!Number.isInteger(n) || n < 1) return fail('Invalid --runs', 2);
   console.log(buildDeterministicSummary(root, {
-    runs: n
+    runs: n, report: Boolean(flags.report)
   }));
   return ok();
 }
@@ -608,9 +646,9 @@ export async function runConfig(flags) {
       patch[item.slice(0, i)] = val;
     }
   }
-  const valid = new Set(['maxIterations', 'compactEvery', 'experimentTimeGoalSeconds', 'timeoutSeconds', 'checksTimeoutSeconds', 'selectionStrategy', 'objectiveWeights', 'objectiveDirections', 'maxRegressionPercent']);
+  const valid = new Set(['maxIterations', 'compactEvery', 'experimentTimeGoalSeconds', 'timeoutSeconds', 'checksTimeoutSeconds', 'selectionStrategy', 'objectiveWeights', 'objectiveDirections', 'maxRegressionPercent', 'informationalMetrics', 'noisePercent']);
   for (const [k, v] of Object.entries(patch)) {
-    if (!valid.has(k) || ['maxIterations', 'compactEvery', 'experimentTimeGoalSeconds', 'timeoutSeconds', 'checksTimeoutSeconds'].includes(k) && !(typeof v === 'number' && Number.isFinite(v) && v > 0) || k === 'selectionStrategy' && !['pareto', 'geomean'].includes(v) || k === 'maxRegressionPercent' && v !== null && !(typeof v === 'number' && v > 0) || ['objectiveWeights', 'objectiveDirections'].includes(k) && !object(v)) return fail(`Invalid config ${k}`, 2);
+    if (!valid.has(k) || k === 'informationalMetrics' && !(Array.isArray(v) && v.every(x => typeof x === 'string' && x.trim().length > 0)) || k === 'noisePercent' && !(v === null || typeof v === 'number' && Number.isFinite(v) && v > 0) || ['maxIterations', 'compactEvery', 'experimentTimeGoalSeconds', 'timeoutSeconds', 'checksTimeoutSeconds'].includes(k) && !(typeof v === 'number' && Number.isFinite(v) && v > 0) || k === 'selectionStrategy' && !['pareto', 'geomean'].includes(v) || k === 'maxRegressionPercent' && v !== null && !(typeof v === 'number' && v > 0) || ['objectiveWeights', 'objectiveDirections'].includes(k) && !object(v)) return fail(`Invalid config ${k}`, 2);
   }
   console.log(JSON.stringify(Object.keys(patch).length ? writeConfigPatch(root, patch) : readConfig(root), null, 2));
   return ok();

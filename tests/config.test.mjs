@@ -25,3 +25,15 @@ test('config defaults and atomic patches', () => {
     });
   }
 });
+
+test('live noise and informational metrics reset when removed or invalid', async () => {
+  const { refreshConfigLimits } = await import('../skills/autoresearch/scripts/lib/config.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-live-'));
+  try {
+    const state = { secondaryMetrics: [], objectives: [], metricName: 'x', bestDirection: 'lower' };
+    writeConfigPatch(root, {noisePercent: 2, informationalMetrics: [' a ', 'a', '', 3, 'b']});
+    refreshConfigLimits(root,state); assert.equal(state.noisePercent,2); assert.deepEqual(state.informationalMetrics,['a','b']);
+    writeConfigPatch(root, {noisePercent: -1, informationalMetrics: null});
+    refreshConfigLimits(root,state); assert.equal(state.noisePercent,null); assert.deepEqual(state.informationalMetrics,[]);
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
