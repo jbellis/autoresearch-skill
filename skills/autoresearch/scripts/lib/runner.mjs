@@ -536,11 +536,12 @@ export async function runExperiment(flags) {
         });
       }
     }
-    if (status === 'discard') for (const [name, value] of Object.entries(secondary)) {
+    const lastKeep = [...runs].reverse().find(r => r.status === 'keep');
+    if (status === 'discard' && lastKeep) for (const [name, value] of Object.entries(secondary)) {
       if (infoSet.has(name) || activeNames.has(name) || !Number.isFinite(value)) continue;
-      const ref = [...runs].reverse().find(r => r.status === 'keep' && Number.isFinite(r.metrics?.[name]))?.metrics[name];
+      const ref = lastKeep.metrics?.[name];
       const def = state.secondaryMetrics.find(x => x.name === name) || { name };
-      if (ref !== undefined && ref !== 0 && isBetter(value, ref, resolveSecondaryDirection(def, state.bestDirection))) {
+      if (Number.isFinite(ref) && ref !== 0 && isBetter(value, ref, resolveSecondaryDirection(def, state.bestDirection))) {
         const pct = (value - ref) / Math.abs(ref) * 100;
         if (Math.abs(pct) >= 5) secondaryImprovements.push({ name, deltaPct: pct });
       }

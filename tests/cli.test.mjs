@@ -91,6 +91,9 @@ test('discards advise only secondary gains against latest keep, respecting infor
   measure(d,'echo METRIC cost=95; echo METRIC memory=70'); r=experiment(d); assert.match(r.stdout,/secondary metric improved/);
   cliRun(d,['config','--patch',JSON.stringify({informationalMetrics:['memory']})]); r=experiment(d); assert.doesNotMatch(r.stdout,/secondary metric improved/);
   measure(d,'echo METRIC cost=80; echo METRIC memory=120'); r=experiment(d); assert.doesNotMatch(r.stdout,/Secondary tradeoff/);
+  cliRun(d,['config','--patch',JSON.stringify({informationalMetrics:[]})]);
+  measure(d,'echo METRIC cost=70'); assert.equal(experiment(d).status,0);
+  measure(d,'echo METRIC cost=75; echo METRIC memory=50'); r=experiment(d); assert.doesNotMatch(r.stdout,/secondary metric improved/);
 }));
 test('confirmation median rejects a lucky first sample and aggregates secondary values', () => fixture(d => {
   init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
