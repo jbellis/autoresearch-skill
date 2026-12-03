@@ -1,0 +1,13 @@
+{
+  "name": "autoresearch-skill",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Harness-agnostic Agent Skill for autonomous experiment loops — run, measure, keep or discard, and finalize clean review branches. Ported from pi-autoresearch.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs && bash tests/finalize_test.sh"
+  }
+}
