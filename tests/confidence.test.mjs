@@ -30,7 +30,9 @@ test('noise floor and relative noise band handle boundaries', async () => {
   const runs = [100, 102, 101].map(metric => ({metric, status:'keep', segment:0}));
   assert.equal(computeNoiseFloor(runs,0),1);
   assert.equal(isWithinNoiseBand(105,100,5),true);
+  assert.equal(isWithinNoiseBand(107,100,7),true);
   assert.equal(isWithinNoiseBand(106,100,5),false);
-  assert.equal(isWithinNoiseBand(0,0,5),false);
+  assert.equal(isWithinNoiseBand(0,0,5),true);
+  assert.equal(isWithinNoiseBand(1,0,5),false);
   assert.equal(isWithinNoiseBand(100,100,Infinity),false);
 });

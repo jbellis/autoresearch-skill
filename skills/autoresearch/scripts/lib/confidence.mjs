@@ -24,7 +24,7 @@ export function computeNoiseFloor(results, segment) {
   return noiseFloor === 0 ? null : noiseFloor;
 }
 export function isWithinNoiseBand(metric, best, noisePercent) {
-  return best !== null && best !== 0 && Number.isFinite(metric) && typeof noisePercent === 'number' && Number.isFinite(noisePercent) && noisePercent > 0 && Math.abs(metric - best) / Math.abs(best) * 100 <= noisePercent;
+  return best !== null && Number.isFinite(best) && Number.isFinite(metric) && typeof noisePercent === 'number' && Number.isFinite(noisePercent) && noisePercent > 0 && Math.abs(metric - best) * 100 <= Math.abs(best) * noisePercent;
 }
 export function computeConfidence(results, segment, direction) {
   const cur = currentResults(results, segment).filter(r => (r.status === "keep" || r.status === "discard") && r.metric > 0);
