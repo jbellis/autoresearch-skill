@@ -250,8 +250,10 @@ export async function runExperiment(flags) {
     const started = Date.now();
     let ended = started, tail = '';
     const spans = [], timingWarnings = [];
-    const measureOnce = async () => {
+    const measureOnce = async (sampleNum = 1) => {
       const start = Date.now(), timing = new TimingCollector(start), metrics = new MetricCollector();
+      const logHeader = sampleNum > 1 ? `\n--- confirmation run ${sampleNum} ---\n` : '';
+      if (logHeader) tail = (tail + logHeader).slice(-8192);
       const feed = stream => chunk => {
         metrics.feed(chunk, stream);
         timing.feed(chunk, stream);
@@ -260,7 +262,7 @@ export async function runExperiment(flags) {
       const run = await runSupervisedCommand({
         supervisorEntryPath: entrypoint, supervisorPrefixArgs: ['_supervise'], cwd: root,
         shellCmd: command, timeoutMs: 1000 * (Number(p.timeout ?? p.timeout_seconds) || state.timeoutSeconds),
-        logPath: sessionFilePath(root, 'lastRunLog'), signal: abort.signal,
+        logPath: sessionFilePath(root, 'lastRunLog'), appendLog: sampleNum > 1, logHeader, signal: abort.signal,
         onStdoutChunk: feed('stdout'), onStderrChunk: feed('stderr')
       });
       ended = Date.now();
@@ -268,7 +270,7 @@ export async function runExperiment(flags) {
       timingWarnings.push(...timing.warnings);
       return { run, values: metrics.finish() };
     };
-    let { run, values } = await measureOnce();
+    let { run, values } = await measureOnce(1);
     if (deferred) return { exitCode: signals[deferred] };
     if (run.supervisorFailed || run.error) return fail(`Benchmark supervisor failed: ${run.error || 'unknown error'}`);
     let passed = run.exitCode === 0 && !run.timedOut;
@@ -277,15 +279,14 @@ export async function runExperiment(flags) {
     const multi = state.objectives.length >= 2, pareto = multi && state.selectionStrategy === 'pareto';
     const active = multi ? state.objectives : [{ name: state.metricName, direction: state.bestDirection }];
     const valid = v => active.every(o => Number.isFinite(v[o.name]) && (o.direction !== 'higher' || v[o.name] > 0));
-    if (passed && !valid(values)) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
     let metric = passed ? values[state.metricName] ?? 0 : 0;
     const confirmSamples = [], sampleValues = [];
-    let confirmMethod = null, confirmationFailure = null;
-    if (!multi && passed && best !== null && state.noisePercent !== null && valid(values) && isWithinNoiseBand(metric, best, state.noisePercent)) {
+    let confirmMethod = null, confirmationFailure = null, invalidMetrics = passed && !valid(values);
+    if (!multi && passed && !invalidMetrics && best !== null && state.noisePercent !== null && isWithinNoiseBand(metric, best, state.noisePercent)) {
       confirmSamples.push(metric); sampleValues.push(values);
       const passesGate = m => isBetter(m, best, state.bestDirection) || p.keep_on_tie && (m === best || isWithinNoiseBand(m, best, state.noisePercent));
       for (let n = 2; n <= 3; n++) {
-        const result = await measureOnce();
+        const result = await measureOnce(n);
         run = result.run;
         if (deferred) return { exitCode: signals[deferred] };
         if (run.supervisorFailed || run.error) return fail(`Benchmark supervisor failed: ${run.error || 'unknown error'}`);
@@ -295,7 +296,12 @@ export async function runExperiment(flags) {
           confirmationFailure = run.timedOut ? `confirmation run ${n} timeout` : `confirmation run ${n} failed (exit ${run.exitCode})`;
           break;
         }
-        if (!valid(result.values)) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
+        if (!valid(result.values)) {
+          invalidMetrics = true;
+          values = result.values;
+          metric = 0;
+          break;
+        }
         sampleValues.push(result.values); confirmSamples.push(result.values[state.metricName]);
         if (n === 2 && passesGate(confirmSamples[0]) !== passesGate(confirmSamples[1])) continue;
         confirmMethod = n === 2 ? 'mean' : 'median';
@@ -339,6 +345,7 @@ export async function runExperiment(flags) {
       if (checks.supervisorFailed || checks.error) return fail(`Checks supervisor failed: ${checks.error || 'unknown error'}`);
     }
     const checksPassed = !checks || checks.exitCode === 0 && !checks.timedOut;
+    if (passed && checksPassed && (invalidMetrics || !valid(values))) return fail('Invalid benchmark output: required METRIC values are missing or invalid', 3);
     holding = true;
     const candidates = buildParetoCandidates(state.results, state.currentSegment, state.metricName);
     let verdict = null;

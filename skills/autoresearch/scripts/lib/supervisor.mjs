@@ -102,15 +102,16 @@ export async function runSupervisorProcess(argv) {
 
 export function runSupervisedCommand({
   supervisorEntryPath, supervisorPrefixArgs = [], cwd, shellCmd, bashFile, timeoutMs,
-  logPath, onStdoutChunk, onStderrChunk, onStarted, signal,
+  logPath, appendLog = false, logHeader = '', onStdoutChunk, onStderrChunk, onStarted, signal,
 }) {
   const args = [supervisorEntryPath, ...supervisorPrefixArgs, '--cwd', cwd,
     '--parent-pid', String(process.pid), ...(bashFile ? ['--bash-file', bashFile] : ['--shell-cmd', shellCmd])];
   const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
   let pgid = null, result = null, timedOut = false, buffer = '';
-  const log = logPath ? fs.createWriteStream(logPath) : null;
+  const log = logPath ? fs.createWriteStream(logPath, { flags: appendLog ? 'a' : 'w' }) : null;
   let logError = null;
   log?.on('error', error => { logError = error; });
+  if (log && logHeader) log.write(logHeader);
   for (const [src, callback] of [[child.stdout, onStdoutChunk], [child.stderr, onStderrChunk]]) {
     src.on('data', chunk => { log?.write(chunk); callback?.(chunk); });
   }

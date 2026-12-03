@@ -106,3 +106,21 @@ test('missing metric during confirmation leaves run unrecorded', () => fixture(d
   measure(d,'if test -f .auto/seen; then echo no-metric; else touch .auto/seen; echo METRIC cost=99; fi');
   const r=experiment(d); assert.equal(r.status,3); assert.equal(log(d).length,1);
 }));
+test('failing checks still record and revert when metrics are missing', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0);
+  fs.writeFileSync(path.join(d,'.auto','checks.sh'),'exit 1\n');
+  fs.writeFileSync(path.join(d,'code'),'broken\n');
+  measure(d,'echo no-metric');
+  let r=experiment(d); assert.equal(r.status,0,r.stderr); assert.equal(log(d).at(-1).status,'checks_failed'); assert.equal(fs.readFileSync(path.join(d,'code'),'utf8'),'base\n');
+  cliRun(d,['config','--set','noisePercent=5']);
+  fs.writeFileSync(path.join(d,'code'),'broken-confirm\n');
+  measure(d,'if test -f .auto/seen; then echo no-metric; else touch .auto/seen; echo METRIC cost=99; fi');
+  r=experiment(d); assert.equal(r.status,0,r.stderr); assert.equal(log(d).at(-1).status,'checks_failed'); assert.equal(fs.readFileSync(path.join(d,'code'),'utf8'),'base\n');
+}));
+test('last-run.log preserves output from all confirmation samples', () => fixture(d => {
+  init(d); measure(d,'echo METRIC cost=100'); assert.equal(experiment(d).status,0); cliRun(d,['config','--set','noisePercent=5']);
+  measure(d,'n=$(cat .auto/count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > .auto/count; echo "sample-$n-diag"; case "$n" in 1) v=104;; 2) v=98;; 3) v=98;; esac; echo METRIC cost=$v');
+  const r=experiment(d); assert.equal(r.status,0,r.stderr);
+  const runLog=fs.readFileSync(path.join(d,'.auto','last-run.log'),'utf8');
+  assert.match(runLog,/sample-1-diag/); assert.match(runLog,/--- confirmation run 2 ---/); assert.match(runLog,/sample-2-diag/); assert.match(runLog,/--- confirmation run 3 ---/); assert.match(runLog,/sample-3-diag/);
+}));
